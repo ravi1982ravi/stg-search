@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import outbox
@@ -33,6 +34,11 @@ STATE_FILE = SIGNALS_DIR / 'champion_watch.json'
 # holdout gate (holdout PnL >= 0, >=3/5 symbols profitable, >=30 train trades).
 # Raise with CHAMPION_MIN_HOLDOUT_PNL (e.g. 2.0) to only recommend stronger ones.
 MIN_HOLDOUT_PNL = float(os.environ.get('CHAMPION_MIN_HOLDOUT_PNL', '0.0'))
+
+# Freshness gate: skip champions crowned longer than this ago (minutes).
+# Prevents delivering stale recommendations after price has moved past entry.
+# Set to 0 to disable the age check entirely.
+MAX_AGE_MINUTES = float(os.environ.get('CHAMPION_MAX_AGE_MINUTES', '60'))
 
 
 def _load_processed() -> set[str]:
@@ -71,6 +77,31 @@ def _price(value) -> str:
     return f'{value:.2f}' if isinstance(value, (int, float)) else 'n/a'
 
 
+def _parse_ts(ts: str | None) -> datetime | None:
+    """Parse a champion alert timestamp.  Engine writes IST like
+    ``2026-12-16 22:45:48 IST``; fall back to ISO or return None."""
+    if not ts:
+        return None
+    for fmt in ('%Y-%m-%d %H:%M:%S IST', '%Y-%m-%dT%H:%M:%S%z', '%Y-%m-%d %H:%M:%S'):
+        try:
+            dt = datetime.strptime(ts.replace(' IST', ''), fmt.replace(' IST', ''))
+            return dt.replace(tzinfo=timezone(timedelta(hours=5, minutes=30)))
+        except ValueError:
+            continue
+    return None
+
+
+def _is_stale(row: dict) -> bool:
+    """True when the champion is older than MAX_AGE_MINUTES or has no timestamp."""
+    if MAX_AGE_MINUTES <= 0:
+        return False
+    ts = _parse_ts(row.get('ts'))
+    if ts is None:
+        return True
+    now = datetime.now(ts.tzinfo or timezone.utc)
+    return (now - ts) > timedelta(minutes=MAX_AGE_MINUTES)
+
+
 def _format(row: dict) -> str:
     side = row.get('side') or 'n/a'
     entry = row.get('entry') or '(see conditions)'
@@ -97,7 +128,13 @@ def _format(row: dict) -> str:
 
 
 def _new_champions() -> list[dict]:
-    """Return champion rows not yet processed that clear the holdout bar."""
+    """Return champion rows not yet processed that clear the holdout bar
+    and are fresh enough to still be tradable.
+
+    Stale champions are marked processed (skipped forever) but never
+    delivered, so a live price never sees a recommendation whose entry
+    has already passed.
+    """
     processed = _load_processed()
     newly = []
     for row in _read_alerts():
@@ -108,6 +145,10 @@ def _new_champions() -> list[dict]:
         if not isinstance(ho, (int, float)) or ho < MIN_HOLDOUT_PNL:
             processed.add(sid)
             continue
+        if _is_stale(row):
+            processed.add(sid)
+            logger.info('skipping stale champion %s (older than %sm)', sid, MAX_AGE_MINUTES)
+            continue
         newly.append(row)
         processed.add(sid)
     if newly:
@@ -116,7 +157,10 @@ def _new_champions() -> list[dict]:
 
 
 def check_champions() -> list[str]:
-    """Return recommendation texts for new good-probability champions (no send)."""
+    """Return recommendation texts for new good-probability champions (no send).
+
+    Champions older than CHAMPION_MAX_AGE_MINUTES are skipped as stale.
+    """
     return [_format(row) for row in _new_champions()]
 
 
